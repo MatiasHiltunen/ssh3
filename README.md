@@ -21,6 +21,14 @@ The Go implementation is still the broadest end-user CLI surface. The Rust works
 
 The Rust side is no longer just a codec experiment. It includes working client and server binaries, but some operational features are still Go-only today.
 
+## Post-quantum transport
+
+Both SSH3 implementations require TLS 1.3 with **X25519MLKEM768** on every QUIC hop. This group combines X25519 with ML-KEM-768. Clients and servers reject peers that offer only classical key exchange. Upgrade both ends and any Go proxy jump hosts before deploying. SSH3 disables 0-RTT and checks the negotiated group before processing a conversation.
+
+The Rust server, Go `-generate-selfsigned-cert` option and [OpenSSL helper](generate_openssl_selfsigned_certificate.sh) generate **ML-DSA-65** self-signed certificates. The helper requires OpenSSL 3.5 or later. Existing certificates remain usable with hybrid key exchange. Certificate trust and hostname checks still matter. The development option `--insecure` skips certificate trust checks and leaves the key exchange requirement in place.
+
+This policy covers SSH3 transport. Publicly issued certificates, user keys, agent signatures and OIDC tokens can still use classical signatures. See [policy, library migration and verification](validation/POST_QUANTUM.md) for details.
+
 ## Feature Status
 | Capability | Go CLI/server | Rust workspace | Notes |
 | --- | --- | --- | --- |
@@ -73,7 +81,7 @@ Usage: ssh3-server [OPTIONS]
 For the Rust client, prefer file-backed secret flags such as `--password-file`, `--bearer-token-file`, and `--oidc-client-secret-file` over passing secrets directly on the command line. File-backed secrets are less likely to leak through shell history, process listings, and CI logs.
 
 ### Go
-Use Go 1.27.3 or newer (the current security-patched toolchain).
+Use Go 1.27.3 or newer. Prefer the latest patch release.
 
 ```bash
 go build -o ssh3 ./cmd/ssh3

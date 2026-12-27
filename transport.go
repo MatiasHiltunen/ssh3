@@ -89,7 +89,21 @@ func (s *Server) Serve(packetConn net.PacketConn) error {
 		cfg = s.h3Server.QUICConfig.Clone()
 	}
 	cfg.EnableDatagrams = s.h3Server.EnableDatagrams
-	listener, err := quic.ListenEarly(packetConn, http3.ConfigureTLSConfig(s.h3Server.TLSConfig), cfg)
+	// Require a complete handshake before dispatching any HTTP/3 streams.
+	cfg.Allow0RTT = false
+	if selectConfig := cfg.GetConfigForClient; selectConfig != nil {
+		cfg.GetConfigForClient = func(info *quic.ClientInfo) (*quic.Config, error) {
+			selected, err := selectConfig(info)
+			if err != nil || selected == nil {
+				return selected, err
+			}
+			selected = selected.Clone()
+			selected.Allow0RTT = false
+			return selected, nil
+		}
+	}
+	tlsConfig := ConfigureTLSConfig(http3.ConfigureTLSConfig(s.h3Server.TLSConfig))
+	listener, err := quic.Listen(packetConn, tlsConfig, cfg)
 	if err != nil {
 		return err
 	}
@@ -153,6 +167,10 @@ func (s *Server) Close() error {
 func (s *Server) serveConnection(conn *quic.Conn) {
 	defer s.removeConnection(conn)
 	defer conn.CloseWithError(0, "connection closed")
+	state := conn.ConnectionState()
+	if state.Used0RTT || checkHandshake(&state.TLS) != nil {
+		return
+	}
 	raw, err := s.h3Server.NewRawServerConn(conn)
 	if err != nil {
 		return

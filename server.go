@@ -21,7 +21,7 @@ type Server struct {
 	conversationHandler      ServerConversationHandler
 	lock                     sync.Mutex
 	defaultDatagramQueueSize uint64
-	listener                 *quic.EarlyListener
+	listener                 *quic.Listener
 	connections              map[*quic.Conn]struct{}
 	closed                   bool
 	// conversations map[]
@@ -147,6 +147,10 @@ func (s *Server) GetHTTPHandlerFunc(ctx context.Context) AuthenticatedHandlerFun
 			streamer, streamOK := w.(http3.HTTPStreamer)
 			if !ok || !streamOK {
 				http.Error(w, "HTTP/3 connection unavailable", http.StatusInternalServerError)
+				return
+			}
+			if newConv == nil || newConv.streamCreator != qconn {
+				http.Error(w, "SSH3 connection mismatch", http.StatusForbidden)
 				return
 			}
 			// Hijack only after authentication. HTTPStream flushes the success response.

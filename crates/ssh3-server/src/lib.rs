@@ -979,9 +979,11 @@ async fn route_datagrams(
     connection: Connection,
     channel_router: Arc<IncomingChannelRouter>,
 ) -> Result<(), DatagramDispatchError> {
+    let id = ssh3_quinn::generate_conversation_id(&connection)
+        .map_err(DatagramDispatchError::ConversationId)?;
     loop {
         let datagram = connection.read_datagram().await?;
-        let _ = route_registered_datagram(channel_router.as_ref(), &datagram).await?;
+        let _ = route_registered_datagram(channel_router.as_ref(), id, &datagram).await?;
     }
 }
 
@@ -1940,6 +1942,7 @@ fn is_benign_conversation_error(error: &ConversationError) -> bool {
 fn is_benign_open_channel_error(error: &OpenChannelError) -> bool {
     match error {
         OpenChannelError::Connection(error) => is_benign_connection_error(error),
+        OpenChannelError::ConversationId(_) => false,
         OpenChannelError::Conversation(error) => is_benign_conversation_error(error),
     }
 }

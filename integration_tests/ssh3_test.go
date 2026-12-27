@@ -13,6 +13,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/francoismichel/ssh3/util"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	. "github.com/onsi/gomega/gbytes"
@@ -96,13 +97,29 @@ var _ = BeforeSuite(func() {
 		// run them is they are enabled explicitly.
 		ssh3ServerPath, err = BuildWithEnvironment("../cmd/ssh3-server/main.go", []string{fmt.Sprintf("CGO_ENABLED=%s", os.Getenv("CGO_ENABLED"))})
 		Expect(err).ToNot(HaveOccurred())
+		// Generate the same ML-DSA-65 certificate as the CLI unless the caller
+		// supplied a certificate and key for compatibility testing.
+		certPath, keyPath := os.Getenv("CERT_PEM"), os.Getenv("CERT_PRIV_KEY")
+		if certPath == "" && keyPath == "" {
+			dir, err := os.MkdirTemp("", "ssh3-integration-cert-")
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(os.RemoveAll, dir)
+			certPath, keyPath = path.Join(dir, "cert.pem"), path.Join(dir, "priv.key")
+			pub, priv, err := util.GenerateKey()
+			Expect(err).NotTo(HaveOccurred())
+			cert, err := util.GenerateCert(priv)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(util.DumpCertAndKeyToFiles(cert, pub, priv, certPath, keyPath)).To(Succeed())
+		}
+		Expect(certPath).NotTo(BeEmpty(), "CERT_PEM and CERT_PRIV_KEY must be supplied together")
+		Expect(keyPath).NotTo(BeEmpty(), "CERT_PEM and CERT_PRIV_KEY must be supplied together")
 		serverCommand = exec.Command(ssh3ServerPath,
 			"-bind", serverBind,
 			"-v",
 			"-enable-password-login",
 			"-url-path", DEFAULT_URL_PATH,
-			"-cert", os.Getenv("CERT_PEM"),
-			"-key", os.Getenv("CERT_PRIV_KEY"))
+			"-cert", certPath,
+			"-key", keyPath)
 		serverCommand.Env = append(os.Environ(), "SSH3_LOG_LEVEL=debug")
 		session, err := Start(serverCommand, GinkgoWriter, GinkgoWriter)
 		Expect(err).ToNot(HaveOccurred())
@@ -126,9 +143,12 @@ var _ = BeforeSuite(func() {
 				"-v",
 				"-enable-password-login",
 				"-url-path", DEFAULT_URL_PATH,
-				"-cert", os.Getenv("CERT_PEM"),
-				"-key", os.Getenv("CERT_PRIV_KEY"))
-			backwardsCompatibleServerCommand.Env = append(os.Environ(), "SSH3_LOG_LEVEL=debug")
+				"-cert", certPath,
+				"-key", keyPath)
+			// The legacy modules target Go 1.21, which defaults tlsmlkem to 0.
+			// Exercise their SSH3 wire protocol with the required hybrid TLS group.
+			backwardsCompatibleServerCommand.Env = append(os.Environ(), "SSH3_LOG_LEVEL=debug",
+				"GODEBUG="+os.Getenv("GODEBUG")+",tlsmlkem=1")
 			session, err = Start(backwardsCompatibleServerCommand, GinkgoWriter, GinkgoWriter)
 			Expect(err).ToNot(HaveOccurred())
 			serverSessions[bind] = session
@@ -139,8 +159,8 @@ var _ = BeforeSuite(func() {
 			"-v",
 			"-enable-password-login",
 			"-url-path", DEFAULT_PROXY_URL_PATH,
-			"-cert", os.Getenv("CERT_PEM"),
-			"-key", os.Getenv("CERT_PRIV_KEY"))
+			"-cert", certPath,
+			"-key", keyPath)
 		proxyServerCommand.Env = append(os.Environ(), "SSH3_LOG_LEVEL=debug")
 		proxyServerSession, err = Start(proxyServerCommand, GinkgoWriter, GinkgoWriter)
 		Expect(err).ToNot(HaveOccurred())

@@ -3,16 +3,24 @@ use std::io;
 use async_trait::async_trait;
 use bytes::Bytes;
 use quinn::{Connection, RecvStream, SendDatagramError, VarInt, WriteError};
-use ssh3_core::{DatagramSender, ReceiveStream, SendStream};
+use ssh3_core::{ConversationId, DatagramSender, ReceiveStream, SendStream};
+
+use crate::{ConversationIdError, generate_conversation_id};
 
 #[derive(Clone, Debug)]
 pub struct QuinnDatagramSender {
     connection: Connection,
+    id: ConversationId,
 }
 
 impl QuinnDatagramSender {
-    pub fn new(connection: Connection) -> Self {
-        Self { connection }
+    pub fn new(connection: Connection) -> Result<Self, ConversationIdError> {
+        let id = generate_conversation_id(&connection)?;
+        Ok(Self { connection, id })
+    }
+
+    pub fn conversation_id(&self) -> ConversationId {
+        self.id
     }
 
     pub fn connection(&self) -> &Connection {

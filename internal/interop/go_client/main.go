@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/francoismichel/ssh3"
 	client_pubkey_authentication "github.com/francoismichel/ssh3/auth/plugins/pubkey_authentication/client"
 	"github.com/francoismichel/ssh3/client"
 	client_config "github.com/francoismichel/ssh3/client/config"
@@ -93,22 +94,21 @@ func run() int {
 	}
 	defer udpConn.Close()
 
-	tlsConfig := &tls.Config{
+	tlsConfig := ssh3.ConfigureTLSConfig(&tls.Config{
 		InsecureSkipVerify: insecure,
 		NextProtos:         []string{http3.NextProtoH3},
 		ServerName:         host,
-	}
+	})
 	if serverName != "" {
 		tlsConfig.ServerName = serverName
 	}
 
-	qconn, err := quic.DialEarly(
+	qconn, err := quic.Dial(
 		context.Background(),
 		udpConn,
 		remoteAddr,
 		tlsConfig,
 		&quic.Config{
-			Allow0RTT:          true,
 			EnableDatagrams:    true,
 			KeepAlivePeriod:    time.Second,
 			MaxIncomingStreams: 10,

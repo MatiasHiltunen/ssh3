@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -268,8 +269,13 @@ func CertHasIPSANs(cert *x509.Certificate) (bool, error) {
 	return len(ipAddresses) > 0, err
 }
 
+// GenerateKey creates an ML-DSA-65 signing key for a new SSH3 server certificate.
 func GenerateKey() (crypto.PublicKey, crypto.PrivateKey, error) {
-	return ed25519.GenerateKey(rand.Reader)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		return nil, nil, err
+	}
+	return key.PublicKey(), key, nil
 }
 
 func GenerateCert(priv crypto.PrivateKey) (*x509.Certificate, error) {
@@ -288,7 +294,7 @@ func GenerateCert(priv crypto.PrivateKey) (*x509.Certificate, error) {
 		NotBefore: time.Now(),
 		NotAfter:  time.Now().Add(time.Hour * 24 * 365 * 10),
 
-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		DNSNames:              []string{"*", "selfsigned.ssh3"},

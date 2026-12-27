@@ -8,18 +8,47 @@ use http::{
 };
 use ssh3_core::{Conversation, ConversationError, ConversationId};
 use ssh3_proto::read_var_int;
-use ssh3_quinn::{IncomingChannelRouter, QuinnDatagramSender, RouteAcceptedChannelError};
+use ssh3_quinn::{
+    IncomingChannelRouter, QuinnDatagramSender, RouteAcceptedChannelError, verify_conversation_id,
+};
+
+pub use ssh3_quinn::{
+    ConversationIdError, SSH3_CONVERSATION_ID_LEN, SSH3_EXPORTER_LABEL, generate_conversation_id,
+};
 
 pub const SSH3_PROTOCOL_NAME: &str = "ssh3";
-pub const SSH3_EXPORTER_LABEL: &[u8] = b"EXPORTER-SSH3";
-pub const SSH3_CONVERSATION_ID_LEN: usize = 32;
 pub const SSH3_USER_HEADER: &str = "x-ssh3-user";
 pub const SSH3_VERSION_STRING: &str = "SSH 3.0 ssh3-rust 0.1.0 experimental_spec_version=alpha-00";
 
 pub type QuinnConnection = h3_quinn::Connection;
 pub type ClientConnection = h3::client::Connection<QuinnConnection, Bytes>;
-pub type ServerConnection = h3::server::Connection<QuinnConnection, Bytes>;
-pub type SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+// Keep the HTTP/3 handles bound to the TLS session that created them. Otherwise
+// callers could supply a different connection when opening the conversation.
+pub struct ServerConnection {
+    inner: h3::server::Connection<QuinnConnection, Bytes>,
+    id: ConversationId,
+}
+
+#[derive(Clone)]
+pub struct SendRequest {
+    inner: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    id: ConversationId,
+}
+
+impl SendRequest {
+    pub fn conversation_id(&self) -> ConversationId {
+        self.id
+    }
+
+    pub async fn send_request(
+        &mut self,
+        request: Request<()>,
+    ) -> Result<ClientControlStream, h3::error::StreamError> {
+        self.inner.send_request(request).await
+    }
+}
+
 pub type ClientControlStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 pub type ServerControlStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
@@ -60,34 +89,8 @@ impl From<http::Error> for BuildConnectRequestError {
 }
 
 #[derive(Debug)]
-pub struct ConversationIdError {
-    inner: h3_quinn::quinn::crypto::ExportKeyingMaterialError,
-}
-
-impl fmt::Display for ConversationIdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "failed to export conversation keying material: {:?}",
-            self.inner
-        )
-    }
-}
-
-impl std::error::Error for ConversationIdError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        None
-    }
-}
-
-impl From<h3_quinn::quinn::crypto::ExportKeyingMaterialError> for ConversationIdError {
-    fn from(value: h3_quinn::quinn::crypto::ExportKeyingMaterialError) -> Self {
-        Self { inner: value }
-    }
-}
-
-#[derive(Debug)]
 pub enum ClientConversationError {
+    Connection(h3::error::ConnectionError),
     ConversationId(ConversationIdError),
     Stream(h3::error::StreamError),
     UnexpectedStatus { status: StatusCode },
@@ -96,6 +99,7 @@ pub enum ClientConversationError {
 impl fmt::Display for ClientConversationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Connection(err) => write!(f, "{err}"),
             Self::ConversationId(err) => write!(f, "{err}"),
             Self::Stream(err) => write!(f, "{err}"),
             Self::UnexpectedStatus { status } => write!(f, "unexpected HTTP status: {status}"),
@@ -106,6 +110,7 @@ impl fmt::Display for ClientConversationError {
 impl std::error::Error for ClientConversationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Connection(err) => Some(err),
             Self::ConversationId(err) => Some(err),
             Self::Stream(err) => Some(err),
             Self::UnexpectedStatus { .. } => None,
@@ -172,6 +177,7 @@ impl From<ConversationIdError> for ServerConversationError {
 
 #[derive(Debug)]
 pub enum DatagramDispatchError {
+    ConversationId(ConversationIdError),
     Connection(h3_quinn::quinn::ConnectionError),
     Proto(ssh3_proto::Error),
     Conversation(ConversationError),
@@ -181,6 +187,7 @@ impl fmt::Display for DatagramDispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connection(err) => write!(f, "{err}"),
+            Self::ConversationId(err) => write!(f, "{err}"),
             Self::Proto(err) => write!(f, "{err}"),
             Self::Conversation(err) => write!(f, "{err}"),
         }
@@ -191,6 +198,7 @@ impl std::error::Error for DatagramDispatchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connection(err) => Some(err),
+            Self::ConversationId(err) => Some(err),
             Self::Proto(err) => Some(err),
             Self::Conversation(err) => Some(err),
         }
@@ -238,7 +246,7 @@ pub struct ServerConnectionDriver {
 impl ServerConnectionDriver {
     pub async fn new(
         connection: h3_quinn::quinn::Connection,
-    ) -> Result<Self, h3::error::ConnectionError> {
+    ) -> Result<Self, ServerConversationError> {
         let server = new_server(connection.clone()).await?;
         Ok(Self {
             connection,
@@ -285,7 +293,7 @@ impl ServerConnectionDriver {
         &self,
         datagram: &[u8],
     ) -> Result<Option<Arc<Conversation>>, DatagramDispatchError> {
-        route_registered_datagram(self.channel_router.as_ref(), datagram).await
+        route_registered_datagram(self.channel_router.as_ref(), self.server.id, datagram).await
     }
 
     pub async fn accept_and_route_datagram(
@@ -331,18 +339,25 @@ pub fn configure_server_builder(builder: &mut h3::server::Builder) -> &mut h3::s
 
 pub async fn new_client(
     connection: h3_quinn::quinn::Connection,
-) -> Result<(ClientConnection, SendRequest), h3::error::ConnectionError> {
+) -> Result<(ClientConnection, SendRequest), ClientConversationError> {
+    let id = generate_conversation_id(&connection)?;
     let mut builder = h3::client::builder();
     configure_client_builder(&mut builder);
-    builder.build(QuinnConnection::new(connection)).await
+    let (driver, inner) = builder
+        .build(QuinnConnection::new(connection))
+        .await
+        .map_err(ClientConversationError::Connection)?;
+    Ok((driver, SendRequest { inner, id }))
 }
 
 pub async fn new_server(
     connection: h3_quinn::quinn::Connection,
-) -> Result<ServerConnection, h3::error::ConnectionError> {
+) -> Result<ServerConnection, ServerConversationError> {
+    let id = generate_conversation_id(&connection)?;
     let mut builder = h3::server::builder();
     configure_server_builder(&mut builder);
-    builder.build(QuinnConnection::new(connection)).await
+    let inner = builder.build(QuinnConnection::new(connection)).await?;
+    Ok(ServerConnection { inner, id })
 }
 
 pub fn build_connect_request(
@@ -360,14 +375,6 @@ pub fn build_connect_request(
     Ok(request)
 }
 
-pub fn generate_conversation_id(
-    connection: &h3_quinn::quinn::Connection,
-) -> Result<ConversationId, ConversationIdError> {
-    let mut conversation_id = [0; SSH3_CONVERSATION_ID_LEN];
-    connection.export_keying_material(&mut conversation_id, SSH3_EXPORTER_LABEL, &[])?;
-    Ok(conversation_id)
-}
-
 pub async fn establish_client_conversation(
     send_request: &mut SendRequest,
     connection: h3_quinn::quinn::Connection,
@@ -375,7 +382,10 @@ pub async fn establish_client_conversation(
     max_packet_size: u64,
     default_datagrams_queue_size: usize,
 ) -> Result<EstablishedClientConversation, ClientConversationError> {
-    let conversation_id = generate_conversation_id(&connection)?;
+    let sender = QuinnDatagramSender::new(connection.clone())?;
+    if sender.conversation_id() != send_request.id {
+        return Err(ConversationIdError::ConnectionMismatch.into());
+    }
     let mut control_stream = send_request.send_request(request).await?;
     let response = control_stream.recv_response().await?;
     if response.status() != StatusCode::OK {
@@ -386,10 +396,10 @@ pub async fn establish_client_conversation(
 
     let conversation = Arc::new(Conversation::new(
         control_stream.id().into_inner(),
-        conversation_id,
+        sender.conversation_id(),
         max_packet_size,
         default_datagrams_queue_size,
-        Arc::new(QuinnDatagramSender::new(connection.clone())),
+        Arc::new(sender),
     ));
 
     Ok(EstablishedClientConversation {
@@ -406,17 +416,20 @@ pub async fn accept_server_conversation(
     max_packet_size: u64,
     default_datagrams_queue_size: usize,
 ) -> Result<Option<AcceptedServerConversation>, ServerConversationError> {
-    let Some(resolver) = server.accept().await? else {
+    let sender = QuinnDatagramSender::new(connection.clone())?;
+    if sender.conversation_id() != server.id {
+        return Err(ConversationIdError::ConnectionMismatch.into());
+    }
+    let Some(resolver) = server.inner.accept().await? else {
         return Ok(None);
     };
     let (request, control_stream) = resolver.resolve_request().await?;
-    let conversation_id = generate_conversation_id(&connection)?;
     let conversation = Arc::new(Conversation::new(
         control_stream.id().into_inner(),
-        conversation_id,
+        sender.conversation_id(),
         max_packet_size,
         default_datagrams_queue_size,
-        Arc::new(QuinnDatagramSender::new(connection.clone())),
+        Arc::new(sender),
     ));
 
     Ok(Some(AcceptedServerConversation {
@@ -479,6 +492,7 @@ pub async fn dispatch_datagram(
 
 pub async fn route_registered_datagram(
     channel_router: &IncomingChannelRouter,
+    connection_id: ConversationId,
     datagram: &[u8],
 ) -> Result<Option<Arc<Conversation>>, DatagramDispatchError> {
     let mut cursor = Cursor::new(datagram);
@@ -486,6 +500,11 @@ pub async fn route_registered_datagram(
     let Some(conversation) = channel_router.conversation(control_stream_id) else {
         return Ok(None);
     };
+    if connection_id != conversation.conversation_id() {
+        return Err(DatagramDispatchError::ConversationId(
+            ConversationIdError::ConnectionMismatch,
+        ));
+    }
 
     let offset = cursor.position() as usize;
     match conversation.add_datagram(&datagram[offset..]).await {
@@ -498,6 +517,8 @@ pub async fn dispatch_one_datagram(
     conversation: &Conversation,
     connection: &h3_quinn::quinn::Connection,
 ) -> Result<(), DatagramDispatchError> {
+    verify_conversation_id(connection, conversation.conversation_id())
+        .map_err(DatagramDispatchError::ConversationId)?;
     let datagram = connection.read_datagram().await?;
     dispatch_datagram(conversation, &datagram).await
 }
@@ -506,8 +527,12 @@ pub async fn dispatch_datagrams_forever(
     conversation: Arc<Conversation>,
     connection: h3_quinn::quinn::Connection,
 ) -> Result<(), DatagramDispatchError> {
+    // The pair is immutable for the lifetime of the loop. Validate it once.
+    verify_conversation_id(&connection, conversation.conversation_id())
+        .map_err(DatagramDispatchError::ConversationId)?;
     loop {
-        dispatch_one_datagram(conversation.as_ref(), &connection).await?;
+        let datagram = connection.read_datagram().await?;
+        dispatch_datagram(&conversation, &datagram).await?;
     }
 }
 
@@ -545,6 +570,80 @@ mod tests {
             Some(SSH3_PROTOCOL_NAME)
         );
         assert_eq!(request_user_agent(&request), Some(SSH3_VERSION_STRING));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_mismatched_transports_before_connect() {
+        let (tls, cert) = self_signed_server_config(vec!["localhost".to_string()]).unwrap();
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let server = h3_quinn::quinn::Endpoint::server(tls, bind).unwrap();
+        let mut client = h3_quinn::quinn::Endpoint::client(bind).unwrap();
+        client.set_default_client_config(client_config_for_certificate(cert).unwrap());
+        let connect = || async {
+            let dial = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (out, incoming) =
+                tokio::join!(dial, async { server.accept().await.unwrap().await });
+            (out.unwrap(), incoming.unwrap())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (out, incoming) = connect().await;
+            let (other_out, other_incoming) = connect().await;
+            let (_driver, mut send) = new_client(out.clone()).await.unwrap();
+            let conversation = std::sync::Arc::new(ssh3_core::Conversation::new(
+                0,
+                send.conversation_id(),
+                30_000,
+                10,
+                std::sync::Arc::new(super::QuinnDatagramSender::new(out).unwrap()),
+            ));
+            let router = super::IncomingChannelRouter::new();
+            router.register_conversation(conversation.clone());
+            assert!(matches!(
+                super::route_registered_datagram(
+                    &router,
+                    super::generate_conversation_id(&other_out).unwrap(),
+                    &[0]
+                )
+                .await,
+                Err(super::DatagramDispatchError::ConversationId(
+                    super::ConversationIdError::ConnectionMismatch
+                ))
+            ));
+            assert!(matches!(
+                super::dispatch_one_datagram(&conversation, &other_out).await,
+                Err(super::DatagramDispatchError::ConversationId(
+                    super::ConversationIdError::ConnectionMismatch
+                ))
+            ));
+            assert!(matches!(
+                super::dispatch_datagrams_forever(conversation, other_out.clone()).await,
+                Err(super::DatagramDispatchError::ConversationId(
+                    super::ConversationIdError::ConnectionMismatch
+                ))
+            ));
+            let mut http = new_server(incoming).await.unwrap();
+            let request = build_connect_request(
+                "https://localhost/ssh3-term".parse().unwrap(),
+                SSH3_VERSION_STRING,
+            )
+            .unwrap();
+            assert!(matches!(
+                establish_client_conversation(&mut send, other_out, request, 30_000, 10).await,
+                Err(super::ClientConversationError::ConversationId(
+                    super::ConversationIdError::ConnectionMismatch
+                ))
+            ));
+            assert!(matches!(
+                accept_server_conversation(&mut http, other_incoming, 30_000, 10).await,
+                Err(super::ServerConversationError::ConversationId(
+                    super::ConversationIdError::ConnectionMismatch
+                ))
+            ));
+        })
+        .await
+        .expect("a mismatched transport must fail before HTTP/3 I/O");
     }
 
     #[tokio::test]

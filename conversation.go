@@ -42,6 +42,9 @@ type Conversation struct {
 }
 
 func GenerateConversationID(tls *tls.ConnectionState) (convID ConversationID, err error) {
+	if err := checkHandshake(tls); err != nil {
+		return convID, err
+	}
 	ret, err := tls.ExportKeyingMaterial("EXPORTER-SSH3", nil, 32)
 	if err != nil {
 		return convID, err
@@ -81,6 +84,15 @@ func NewClientConversation(maxPacketsize uint64, defaultDatagramsQueueSize uint6
 
 func (c *Conversation) EstablishClientConversation(req *http.Request, roundTripper *http3.Transport, qconn *quic.Conn, supportedVersions []Version) error {
 
+	// Check the transport that will actually carry credentials, even when a
+	// library caller created the conversation from a separate TLS state.
+	id, err := connectionID(qconn)
+	if err != nil {
+		return err
+	}
+	if id != c.conversationID {
+		return fmt.Errorf("SSH3 conversation belongs to a different QUIC connection")
+	}
 	c.streamCreator = qconn
 	c.messageSender = qconn
 	c.context, c.cancelContext = context.WithCancelCause(qconn.Context())
@@ -266,13 +278,15 @@ func NewServerConversation(ctx context.Context, controlStream Stream, qconn *qui
 	if err := validatePacketSize(maxPacketsize); err != nil {
 		return nil, err
 	}
-	tls := qconn.ConnectionState().TLS
-	convID, err := GenerateConversationID(&tls)
+	convID, err := connectionID(qconn)
 	if err != nil {
 		log.Error().Msgf("could not generate conversation ID on server")
 		return nil, err
 	}
 
+	if sender, ok := messageSender.(*quic.Conn); ok && sender != qconn {
+		return nil, fmt.Errorf("SSH3 datagram sender belongs to a different QUIC connection")
+	}
 	backgroundContext, backgroundCancelFunc := context.WithCancelCause(ctx)
 
 	conv := &Conversation{

@@ -11,7 +11,10 @@ use ssh3_core::{
 };
 use ssh3_proto::{ChannelHeader, ForwardingAddressFamily, SSH_FRAME_TYPE};
 
-use crate::{QuinnReceiveStream, QuinnSendStream, read_exact_error_to_io};
+use crate::{
+    ConversationIdError, QuinnReceiveStream, QuinnSendStream, generate_conversation_id,
+    read_exact_error_to_io, verify_conversation_id,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IncomingChannel {
@@ -134,34 +137,33 @@ impl IncomingChannelRouter {
             .cloned()
     }
 
-    pub fn route_incoming_channel(
+    pub async fn accept_and_route_channel(
         &self,
-        incoming: IncomingChannel,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
-    ) -> Result<Arc<Conversation>, RouteIncomingChannelError> {
+        connection: &Connection,
+    ) -> Result<Arc<Conversation>, RouteAcceptedChannelError> {
+        let (id, (incoming, send, recv)) = accept_bound_channel(connection).await?;
         let control_stream_id = incoming.header.conversation_stream_id;
         let channel_id = incoming.stream_id;
         let Some(conversation) = self.conversation(control_stream_id) else {
-            return Err(RouteIncomingChannelError::UnknownConversation {
-                control_stream_id,
-                channel_id,
-            });
+            return Err(RouteAcceptedChannelError::Route(
+                RouteIncomingChannelError::UnknownConversation {
+                    control_stream_id,
+                    channel_id,
+                },
+            ));
         };
+        // Control stream numbers can repeat across different QUIC connections.
+        if conversation.conversation_id() != id {
+            return Err(AcceptChannelError::ConversationId(
+                ConversationIdError::ConnectionMismatch,
+            )
+            .into());
+        }
 
         conversation.queue_incoming_accepted_channel(
             incoming.into_accepted_channel_for_conversation(conversation.as_ref(), recv, send),
         );
         Ok(conversation)
-    }
-
-    pub async fn accept_and_route_channel(
-        &self,
-        connection: &Connection,
-    ) -> Result<Arc<Conversation>, RouteAcceptedChannelError> {
-        let (incoming, send, recv) = accept_bi_channel(connection).await?;
-        self.route_incoming_channel(incoming, send, recv)
-            .map_err(RouteAcceptedChannelError::Route)
     }
 
     pub async fn accept_and_route_channels_forever(
@@ -218,6 +220,7 @@ impl From<ssh3_proto::Error> for ChannelSetupError {
 #[derive(Debug)]
 pub enum AcceptChannelError {
     Connection(ConnectionError),
+    ConversationId(ConversationIdError),
     Setup(ChannelSetupError),
 }
 
@@ -225,6 +228,7 @@ impl fmt::Display for AcceptChannelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connection(err) => write!(f, "{err}"),
+            Self::ConversationId(err) => write!(f, "{err}"),
             Self::Setup(err) => write!(f, "{err}"),
         }
     }
@@ -234,6 +238,7 @@ impl std::error::Error for AcceptChannelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connection(err) => Some(err),
+            Self::ConversationId(err) => Some(err),
             Self::Setup(err) => Some(err),
         }
     }
@@ -254,6 +259,7 @@ impl From<ChannelSetupError> for AcceptChannelError {
 #[derive(Debug)]
 pub enum OpenChannelError {
     Connection(ConnectionError),
+    ConversationId(ConversationIdError),
     Conversation(ConversationError),
 }
 
@@ -261,6 +267,7 @@ impl fmt::Display for OpenChannelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connection(err) => write!(f, "{err}"),
+            Self::ConversationId(err) => write!(f, "{err}"),
             Self::Conversation(err) => write!(f, "{err}"),
         }
     }
@@ -270,6 +277,7 @@ impl std::error::Error for OpenChannelError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Connection(err) => Some(err),
+            Self::ConversationId(err) => Some(err),
             Self::Conversation(err) => Some(err),
         }
     }
@@ -342,12 +350,20 @@ impl From<AcceptChannelError> for RouteAcceptedChannelError {
     }
 }
 
-pub async fn accept_bi_channel(
+type BiChannel = (IncomingChannel, quinn::SendStream, RecvStream);
+
+pub async fn accept_bi_channel(connection: &Connection) -> Result<BiChannel, AcceptChannelError> {
+    let (_, channel) = accept_bound_channel(connection).await?;
+    Ok(channel)
+}
+
+async fn accept_bound_channel(
     connection: &Connection,
-) -> Result<(IncomingChannel, quinn::SendStream, quinn::RecvStream), AcceptChannelError> {
+) -> Result<(ConversationId, BiChannel), AcceptChannelError> {
+    let id = generate_conversation_id(connection).map_err(AcceptChannelError::ConversationId)?;
     let (send, mut recv) = connection.accept_bi().await?;
     let incoming = read_incoming_channel(&mut recv).await?;
-    Ok((incoming, send, recv))
+    Ok((id, (incoming, send, recv)))
 }
 
 pub async fn read_incoming_channel(
@@ -376,6 +392,15 @@ pub async fn read_incoming_channel(
     })
 }
 
+async fn open_bound_stream(
+    conversation: &Conversation,
+    connection: &Connection,
+) -> Result<(quinn::SendStream, RecvStream), OpenChannelError> {
+    verify_conversation_id(connection, conversation.conversation_id())
+        .map_err(OpenChannelError::ConversationId)?;
+    Ok(connection.open_bi().await?)
+}
+
 pub async fn open_channel(
     conversation: &Conversation,
     connection: &Connection,
@@ -383,7 +408,7 @@ pub async fn open_channel(
     max_packet_size: u64,
     datagrams_queue_size: usize,
 ) -> Result<Arc<Channel>, OpenChannelError> {
-    let (send, recv) = connection.open_bi().await?;
+    let (send, recv) = open_bound_stream(conversation, connection).await?;
     Ok(conversation.open_channel(
         send.id().into(),
         channel_type,
@@ -401,7 +426,7 @@ pub async fn open_udp_forwarding_channel(
     datagrams_queue_size: usize,
     remote_addr: SocketAddr,
 ) -> Result<Arc<Channel>, OpenChannelError> {
-    let (send, recv) = connection.open_bi().await?;
+    let (send, recv) = open_bound_stream(conversation, connection).await?;
     conversation
         .open_udp_forwarding_channel(
             send.id().into(),
@@ -422,7 +447,7 @@ pub async fn open_tcp_forwarding_channel(
     datagrams_queue_size: usize,
     remote_addr: SocketAddr,
 ) -> Result<Arc<Channel>, OpenChannelError> {
-    let (send, recv) = connection.open_bi().await?;
+    let (send, recv) = open_bound_stream(conversation, connection).await?;
     conversation
         .open_tcp_forwarding_channel(
             send.id().into(),
@@ -530,11 +555,10 @@ mod tests {
         IncomingChannelRouter, RouteAcceptedChannelError, accept_bi_channel, open_channel,
         open_tcp_forwarding_channel, open_udp_forwarding_channel,
     };
-    use crate::{QuinnDatagramSender, client_config_for_certificate, self_signed_server_config};
-
-    fn conversation_id() -> [u8; 32] {
-        [7; 32]
-    }
+    use crate::{
+        AcceptChannelError, ConversationIdError, OpenChannelError, QuinnDatagramSender,
+        client_config_for_certificate, generate_conversation_id, self_signed_server_config,
+    };
 
     async fn loopback() -> (
         quinn::Endpoint,
@@ -610,16 +634,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn channels_reject_a_different_tls_session_even_for_the_same_control_stream() {
+        let (_client_endpoint, _server_endpoint, client, server) = loopback().await;
+        let (_other_client_endpoint, _other_server_endpoint, other, _peer) = loopback().await;
+        let make_conversation = |conn: &quinn::Connection| {
+            Conversation::new(
+                0,
+                generate_conversation_id(conn).unwrap(),
+                4096,
+                8,
+                Arc::new(QuinnDatagramSender::new(conn.clone()).unwrap()),
+            )
+        };
+        let wrong = make_conversation(&other);
+        let target = "127.0.0.1:22".parse().unwrap();
+        for result in [
+            open_channel(&wrong, &client, b"session", 1024, 8).await,
+            open_tcp_forwarding_channel(&wrong, &client, 1024, 8, target).await,
+            open_udp_forwarding_channel(&wrong, &client, 1024, 8, target).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(OpenChannelError::ConversationId(
+                    ConversationIdError::ConnectionMismatch
+                ))
+            ));
+        }
+        let router = IncomingChannelRouter::new();
+        let wrong = Arc::new(wrong);
+        router.register_conversation(wrong.clone());
+        let channel = open_channel(&make_conversation(&client), &client, b"session", 1024, 8)
+            .await
+            .unwrap();
+        channel.maybe_send_header().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            router.accept_and_route_channel(&server),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(RouteAcceptedChannelError::Accept(
+                AcceptChannelError::ConversationId(ConversationIdError::ConnectionMismatch)
+            ))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wrong.accept_channel())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn incoming_channels_round_trip_with_core_messages() {
         let (_client_endpoint, _server_endpoint, client_connection, server_connection) =
             loopback().await;
 
         let conversation = Conversation::new(
             5,
-            conversation_id(),
+            generate_conversation_id(&client_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(client_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(client_connection.clone()).unwrap()),
         );
         let client_channel = open_channel(
             &conversation,
@@ -646,7 +723,13 @@ mod tests {
         assert_eq!(incoming.header.channel_type, b"session".to_vec());
         assert_eq!(incoming.forwarding_target, None);
 
-        let server_channel = incoming.into_channel(conversation_id(), recv, send, None, 8);
+        let server_channel = incoming.into_channel(
+            generate_conversation_id(&server_connection).unwrap(),
+            recv,
+            send,
+            None,
+            8,
+        );
         tokio::time::timeout(Duration::from_secs(5), server_channel.confirm_channel(2048))
             .await
             .unwrap()
@@ -680,17 +763,17 @@ mod tests {
 
         let client_conversation = Conversation::new(
             11,
-            conversation_id(),
+            generate_conversation_id(&client_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(client_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(client_connection.clone()).unwrap()),
         );
         let server_conversation = Conversation::new(
             11,
-            conversation_id(),
+            generate_conversation_id(&server_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(server_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(server_connection.clone()).unwrap()),
         );
         let remote_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443));
         let client_channel = open_udp_forwarding_channel(
@@ -780,10 +863,10 @@ mod tests {
 
         let conversation = Conversation::new(
             12,
-            conversation_id(),
+            generate_conversation_id(&server_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(server_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(server_connection.clone()).unwrap()),
         );
         let remote_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 22));
         let _channel =
@@ -820,17 +903,17 @@ mod tests {
         let control_stream_id = 21;
         let client_conversation = Conversation::new(
             control_stream_id,
-            conversation_id(),
+            generate_conversation_id(&client_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(client_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(client_connection.clone()).unwrap()),
         );
         let server_conversation = Arc::new(Conversation::new(
             control_stream_id,
-            conversation_id(),
+            generate_conversation_id(&server_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(server_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(server_connection.clone()).unwrap()),
         ));
         let router = IncomingChannelRouter::new();
         router.register_conversation(server_conversation.clone());
@@ -917,10 +1000,10 @@ mod tests {
 
         let client_conversation = Conversation::new(
             33,
-            conversation_id(),
+            generate_conversation_id(&client_connection).unwrap(),
             4096,
             8,
-            Arc::new(QuinnDatagramSender::new(client_connection.clone())),
+            Arc::new(QuinnDatagramSender::new(client_connection.clone()).unwrap()),
         );
         let router = IncomingChannelRouter::new();
 

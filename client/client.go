@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -306,12 +305,23 @@ func Dial(ctx context.Context, config *client_config.Config, qconn *quic.Conn,
 	hostUrl.RawQuery = urlQuery.Encode()
 	requestUrl := hostUrl.String()
 
-	var qconf quic.Config
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-qconn.Context().Done():
+		return nil, context.Cause(qconn.Context())
+	case <-qconn.HandshakeComplete():
+	}
+	state := qconn.ConnectionState()
+	if state.Used0RTT {
+		return nil, errors.New("SSH3 does not accept QUIC 0-RTT")
+	}
+	conv, err := ssh3.NewClientConversation(30000, 10, &state.TLS)
+	if err != nil {
+		return nil, err
+	}
 
-	qconf.MaxIncomingStreams = 10
-	qconf.Allow0RTT = true
-	qconf.EnableDatagrams = true
-	qconf.KeepAlivePeriod = 1 * time.Second
+	log.Debug().Msgf("QUIC handshake complete with %s", state.TLS.CurveID)
 
 	var agentKeys []ssh.PublicKey
 	if sshAgent != nil {
@@ -323,21 +333,6 @@ func Dial(ctx context.Context, config *client_config.Config, qconn *quic.Conn,
 		for _, key := range keys {
 			agentKeys = append(agentKeys, key)
 		}
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-qconn.Context().Done():
-		return nil, context.Cause(qconn.Context())
-	case <-qconn.HandshakeComplete():
-	}
-	log.Debug().Msgf("QUIC handshake complete")
-	// Now, we're 1-RTT, we can get the TLS exporter and create the conversation
-	tls := qconn.ConnectionState().TLS
-	conv, err := ssh3.NewClientConversation(30000, 10, &tls)
-	if err != nil {
-		return nil, err
 	}
 
 	// the connection struct is created, now build the request used to establish the connection

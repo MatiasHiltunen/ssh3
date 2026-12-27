@@ -1,7 +1,13 @@
-#! /bin/bash
+#!/bin/sh
+set -eu
+umask 077
 
-# we strongly recommend using classical certificates through e.g. letencrypt
-# however, if you want a comparable security level to OpenSSH's host keys,
-# you can use this script to generate a self-signed certificate for every host
-# and every IP address to install on your server
-openssl req -x509 -sha256 -nodes -newkey rsa:4096 -keyout priv.key -days 3660 -out cert.pem -subj "/C=XX/O=Default Company/OU=XX/CN=selfsigned.ssh3" -addext "subjectAltName = DNS:selfsigned.ssh3,DNS:*"
+# OpenSSL 3.5+ can generate ML-DSA-65. Use the seed-only PKCS#8 format
+# accepted by Go. Older OpenSSL users can run ssh3-server -generate-selfsigned-cert.
+if [ -e priv.key ] || [ -e cert.pem ]; then
+    echo "Refusing to overwrite an existing priv.key or cert.pem" >&2
+    exit 1
+fi
+openssl req -x509 -nodes -newkey ML-DSA-65 -provparam ml-dsa.output_formats=seed-only \
+    -keyout priv.key -days 3660 -out cert.pem -subj "/CN=selfsigned.ssh3" \
+    -addext "subjectAltName = DNS:selfsigned.ssh3"

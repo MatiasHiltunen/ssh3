@@ -12,8 +12,10 @@ path = "src/lib.rs"
 [dependencies]
 async-trait = "0.1.92"
 bytes = "1.12.1"
-quinn = "0.11.12"
-rcgen = "0.14.10"
+# Quinn exposes the negotiated rustls group only via this internal feature.
+# Review the handshake-data contract before changing the pinned release.
+quinn = { version = "=0.11.12", features = ["__rustls-post-quantum-test"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rustls = "0.23.46"
 ssh3-core = { path = "../ssh3-core" }
 ssh3-proto = { path = "../ssh3-proto" }

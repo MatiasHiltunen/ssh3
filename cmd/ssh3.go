@@ -85,18 +85,19 @@ func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog 
 		return nil, -1
 	}
 
-	tlsConf := &tls.Config{
+	// Keep the proxy's trusted hosts separate from the destination's.
+	certPool = certPool.Clone()
+	tlsConf := ssh3.ConfigureTLSConfig(&tls.Config{
 		RootCAs:            certPool,
 		InsecureSkipVerify: skipHostVerification,
 		NextProtos:         []string{http3.NextProtoH3},
 		KeyLogWriter:       keylog,
 		ServerName:         options.Hostname(),
-	}
+	})
 
 	var qconf quic.Config
 
 	qconf.MaxIncomingStreams = 10
-	qconf.Allow0RTT = true
 	qconf.EnableDatagrams = true
 	qconf.KeepAlivePeriod = 1 * time.Second
 
@@ -127,86 +128,76 @@ func setupQUICConnection(ctx context.Context, skipHostVerification bool, keylog 
 	}
 
 	log.Debug().Msgf("dialing QUIC host at %s", remoteAddr)
-	qClient, err := quic.DialEarly(ctx,
+	qClient, err := quic.Dial(ctx,
 		udpConn,
 		remoteAddr,
 		tlsConf,
 		&qconf)
 	if err != nil {
-		if transportErr, ok := err.(*quic.TransportError); ok {
-			if transportErr.ErrorCode.IsCryptoError() {
-				log.Debug().Msgf("received QUIC crypto error on first connection attempt: %s", err)
-				if tty == nil {
-					log.Error().Msgf("insecure server cert in non-terminal session, aborting")
-					return nil, -1
-				}
-				if _, ok := knownHosts[options.CanonicalHostFormat()]; ok {
-					log.Error().Msgf("The server certificate cannot be verified using the one installed in %s. "+
-						"If you did not change the server certificate, it could be a machine-in-the-middle attack. "+
-						"TLS error: %s", knownHostsPath, err)
-					log.Error().Msgf("Aborting.")
-					return nil, -1
-				}
-				// bad certificates, let's mimic the OpenSSH's behaviour similar to host keys
-				tlsConf.InsecureSkipVerify = true
-				var peerCertificate *x509.Certificate
-				certError := fmt.Errorf("we don't want to start a totally insecure connection")
-				tlsConf.VerifyConnection = func(ctx tls.ConnectionState) error {
-					peerCertificate = ctx.PeerCertificates[0]
-					return certError
-				}
+		_ = udpConn.Close()
+		// Trust on first use applies only to certificate verification errors.
+		// A failed key exchange must never trigger a certificate prompt.
+		var verificationError *tls.CertificateVerificationError
+		if errors.As(err, &verificationError) && len(verificationError.UnverifiedCertificates) > 0 {
+			log.Debug().Msgf("certificate verification failed: %s", err)
+			if tty == nil {
+				log.Error().Msgf("insecure server cert in non-terminal session, aborting")
+				return nil, -1
+			}
+			if _, ok := knownHosts[options.CanonicalHostFormat()]; ok {
+				log.Error().Msgf("The server certificate cannot be verified using the one installed in %s. "+
+					"If you did not change the server certificate, it could be a machine-in-the-middle attack. "+
+					"TLS error: %s", knownHostsPath, err)
+				log.Error().Msgf("Aborting.")
+				return nil, -1
+			}
+			// Display the certificate from this handshake without an insecure retry.
+			peerCertificate := verificationError.UnverifiedCertificates[0]
+			if err := peerCertificate.CheckSignatureFrom(peerCertificate); err != nil {
+				log.Error().Msgf("the peer provided an unknown, insecure certificate, that is not self-signed: %s", err)
+				return nil, -1
+			}
+			// first, carriage return
+			_, _ = tty.WriteString("\r")
+			_, err = tty.WriteString("Received an unknown self-signed certificate from the server.\n\r" +
+				"We recommend not using self-signed certificates.\n\r" +
+				"This session is vulnerable a machine-in-the-middle attack.\n\r" +
+				"Certificate fingerprint: " +
+				"SHA256 " + util.Sha256Fingerprint(peerCertificate.Raw) + "\n\r" +
+				"Do you want to add this certificate to ~/.ssh3/known_hosts (yes/no)? ")
+			if err != nil {
+				log.Error().Msgf("cound not write on /dev/tty: %s", err)
+				return nil, -1
+			}
 
-				_, err := quic.DialEarly(ctx,
-					udpConn,
-					remoteAddr,
-					tlsConf,
-					&qconf)
-				if !errors.Is(err, certError) {
-					log.Error().Msgf("could not create client QUIC connection: %s", err)
-					return nil, -1
-				}
-				// let's first check that the certificate is self-signed
-				if err := peerCertificate.CheckSignatureFrom(peerCertificate); err != nil {
-					log.Error().Msgf("the peer provided an unknown, insecure certificate, that is not self-signed: %s", err)
-					return nil, -1
-				}
-				// first, carriage return
-				_, _ = tty.WriteString("\r")
-				_, err = tty.WriteString("Received an unknown self-signed certificate from the server.\n\r" +
-					"We recommend not using self-signed certificates.\n\r" +
-					"This session is vulnerable a machine-in-the-middle attack.\n\r" +
-					"Certificate fingerprint: " +
-					"SHA256 " + util.Sha256Fingerprint(peerCertificate.Raw) + "\n\r" +
-					"Do you want to add this certificate to ~/.ssh3/known_hosts (yes/no)? ")
+			answer := ""
+			reader := bufio.NewReader(tty)
+			for {
+				answer, err = reader.ReadString('\n')
 				if err != nil {
-					log.Error().Msgf("cound not write on /dev/tty: %s", err)
+					log.Error().Msgf("could not read certificate confirmation: %s", err)
 					return nil, -1
 				}
-
-				answer := ""
-				reader := bufio.NewReader(tty)
-				for {
-					answer, _ = reader.ReadString('\n')
-					answer = strings.TrimSpace(answer)
-					_, _ = tty.WriteString("\r") // always ensure a carriage return
-					if answer == "yes" || answer == "no" {
-						break
-					}
-					tty.WriteString("Invalid answer, answer \"yes\" or \"no\" ")
+				answer = strings.TrimSpace(answer)
+				_, _ = tty.WriteString("\r") // always ensure a carriage return
+				if answer == "yes" || answer == "no" {
+					break
 				}
-				if answer == "no" {
-					log.Info().Msg("Connection aborted")
-					return nil, 0
-				}
-				if err := ssh3.AppendKnownHost(knownHostsPath, options.CanonicalHostFormat(), peerCertificate); err != nil {
-					log.Error().Msgf("could not append known host to %s: %s", knownHostsPath, err)
-					return nil, -1
-				}
-				tty.WriteString(fmt.Sprintf("Successfully added the certificate to %s, please rerun the command\n\r", knownHostsPath))
+				tty.WriteString("Invalid answer, answer \"yes\" or \"no\" ")
+			}
+			if answer == "no" {
+				log.Info().Msg("Connection aborted")
 				return nil, 0
 			}
+			if err := ssh3.AppendKnownHost(knownHostsPath, options.CanonicalHostFormat(), peerCertificate); err != nil {
+				log.Error().Msgf("could not append known host to %s: %s", knownHostsPath, err)
+				return nil, -1
+			}
+			tty.WriteString(fmt.Sprintf("Successfully added the certificate to %s, please rerun the command\n\r", knownHostsPath))
+			return nil, 0
 		}
-		log.Error().Msgf("could not establish client QUIC connection: %s", err)
+
+		log.Error().Msgf("could not establish QUIC connection (requires TLS 1.3 with X25519MLKEM768): %s", err)
 		return nil, -1
 	}
 
@@ -690,7 +681,7 @@ func ClientMain() int {
 
 	if qconn == nil {
 		if status != 0 {
-			log.Error().Msgf("could not setup transport for client: %s", err)
+			log.Error().Msg("could not set up transport for client")
 		}
 		return status
 	}

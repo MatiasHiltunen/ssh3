@@ -779,7 +779,7 @@ func ServerMain() int {
 	verbose := flag.Bool("v", false, "verbose mode, if set")
 	displayVersion := flag.Bool("version", false, "if set, displays the software version on standard output and exit")
 	urlPath := flag.String("url-path", "/ssh3-term", "the secret URL path on which the ssh3 server listens")
-	generateSelfSignedCert := flag.Bool("generate-selfsigned-cert", false, "if set, generates a self-self-signed cerificate and key "+
+	generateSelfSignedCert := flag.Bool("generate-selfsigned-cert", false, "if set, generates a self-signed ML-DSA-65 certificate and key "+
 		"that will be stored at the paths indicated by the -cert and -key args (they must not already exist)")
 	certPath := flag.String("cert", "./cert.pem", "the filename of the server certificate (or fullchain)")
 	keyPath := flag.String("key", "./priv.key", "the filename of the certificate private key")
@@ -823,9 +823,7 @@ func ServerMain() int {
 			fmt.Fprintf(os.Stderr, "the \"%s\" certificate private key file does not exist\n", *keyPath)
 		}
 		fmt.Fprintln(os.Stderr, "No certificate available for the QUIC connection.")
-		fmt.Fprintln(os.Stderr, "If you have no certificate and want a security comparable to traditional SSH host keys, "+
-			"you can generate a self-signed certificate using the -generate-selfsigned-cert arg or using the following script:")
-		fmt.Fprintln(os.Stderr, "https://github.com/francoismichel/ssh3/blob/main/generate_openssl_selfsigned_certificate.sh")
+		fmt.Fprintln(os.Stderr, "Use -generate-selfsigned-cert to create a self-signed ML-DSA-65 certificate and key.")
 		return -1
 	} else if *generateSelfSignedCert {
 		if certPathExists {
@@ -919,16 +917,11 @@ func ServerMain() int {
 
 	log.Debug().Msgf("version %s", ssh3.GetCurrentSoftwareVersion())
 
-	quicConf := &quic.Config{
-		Allow0RTT: true,
-	}
-
 	var err error
 
 	server := http3.Server{
 		Handler:         nil,
 		Addr:            *bindAddr,
-		QUICConfig:      quicConf,
 		EnableDatagrams: true,
 		TLSConfig:       tlsConfig,
 	}

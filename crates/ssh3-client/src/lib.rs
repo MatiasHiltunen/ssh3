@@ -29,8 +29,8 @@ use ssh3_auth::{
 use ssh3_core::{Channel, ChannelError, Conversation};
 use ssh3_h3::{
     BuildConnectRequestError, ClientControlStream, ClientConversationError, ConversationIdError,
-    EstablishedClientConversation, SSH3_USER_HEADER, SSH3_VERSION_STRING, SendRequest,
-    generate_conversation_id, new_client, response_server_header,
+    EstablishedClientConversation, SSH3_USER_HEADER, SSH3_VERSION_STRING, SendRequest, new_client,
+    response_server_header,
 };
 use ssh3_proto::{
     ChannelRequest, ChannelRequestMessage, ExecRequest, ExitSignalRequest, Message, PtyRequest,
@@ -1114,7 +1114,7 @@ async fn connect_client_with_browser_opener(
     let (driver_task, pause_driver, driver_paused) =
         spawn_bootstrap_driver(driver, connection.clone());
 
-    let conversation_id = generate_conversation_id(&connection)?;
+    let conversation_id = send_request.conversation_id();
     let mut request =
         ssh3_h3::build_connect_request(config.target_url.clone(), &config.user_agent)?;
     if let Some(username) = config.username.as_deref() {
@@ -1609,8 +1609,8 @@ mod tests {
     use ssh3_core::Channel;
     use ssh3_h3::{
         SSH3_USER_HEADER, SSH3_VERSION_STRING, accept_server_conversation, build_connect_request,
-        establish_client_conversation, generate_conversation_id, is_ssh3_connect, new_client,
-        new_server, response_with_server_header,
+        establish_client_conversation, is_ssh3_connect, new_client, new_server,
+        response_with_server_header,
     };
     use ssh3_proto::{ChannelRequest, Message, SSH_EXTENDED_DATA_NONE};
     use ssh3_quinn::{
@@ -1719,7 +1719,7 @@ mod tests {
         let (driver_task, pause_driver, driver_paused) =
             super::spawn_bootstrap_driver(driver, connection.clone());
 
-        let conversation_id = generate_conversation_id(&connection)?;
+        let conversation_id = send_request.conversation_id();
         let mut request = build_connect_request(config.target_url.clone(), &config.user_agent)?;
         if let Some(username) = config.username.as_deref() {
             request

@@ -5,6 +5,15 @@ on:
       - '**/README.md'
   workflow_dispatch:
 jobs:
+  rust-and-go-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test Rust workspace and Go interoperability
+        run: cargo +stable test --workspace --locked --no-fail-fast
   build-linux:
     strategy:
         matrix:
@@ -25,10 +34,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '${{matrix.go-version}}'
-      - name: Install dependencies to generate ssh keys and certificates
-        run: sudo apt -y update && sudo apt -y install openssh-client openssl
-      - name: Generate server cert
-        run: pushd / && sudo sh ${{ github.workspace }}/generate_openssl_selfsigned_certificate.sh && popd
+      - name: Install dependencies to generate SSH keys
+        run: sudo apt -y update && sudo apt -y install openssh-client
       - name: Generate testuser's SSH key
         run: sudo ssh-keygen -b 4096 -t rsa -f /testuser_id_rsa -q -N ""
       - name: Generate testuser's ed25519 SSH key
@@ -60,8 +67,6 @@ jobs:
       - name: Integration tests
         run: sudo -E PATH=$PATH make -e integration-tests
         env:
-          CERT_PEM: /cert.pem
-          CERT_PRIV_KEY: /priv.key
           ATTACKER_PRIVKEY: /attacker_id_rsa
           TESTUSER_PRIVKEY: /testuser_id_rsa
           TESTUSER_ED25519_PRIVKEY: /testuser_id_ed25519

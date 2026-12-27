@@ -21,7 +21,6 @@ import (
 	"github.com/francoismichel/ssh3/server_auth"
 	"github.com/francoismichel/ssh3/util"
 	"github.com/francoismichel/ssh3/util/unix_util"
-	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -70,10 +69,7 @@ func run() int {
 	}
 	server := http3.Server{
 		EnableDatagrams: true,
-		QUICConfig: &quic.Config{
-			Allow0RTT: true,
-		},
-		TLSConfig: http3.ConfigureTLSConfig(baseTLSConfig),
+		TLSConfig:       baseTLSConfig,
 	}
 
 	ssh3Server := ssh3.NewServer(30_000, 10, &server, func(authenticatedUsername string, conv *ssh3.Conversation) error {
